@@ -1,0 +1,312 @@
+name: Build qwentts.cpp
+
+# Builds only when started by hand or when a qwentts-* tag is pushed, never on ordinary commits.
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "all, or a comma list of: windows-x64, linux-x64, macos-arm64"
+        default: all
+      release:
+        description: "Publish the builds as a GitHub release (tag qwentts-<commit>)"
+        type: boolean
+        default: false
+  push:
+    tags: ["qwentts-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      repo: ${{ steps.pin.outputs.repo }}
+      commit: ${{ steps.pin.outputs.commit }}
+      short: ${{ steps.pin.outputs.short }}
+      cuda: ${{ steps.pin.outputs.cuda }}
+      vulkan_windows: ${{ steps.pin.outputs.vulkan_windows }}
+      vulkan_linux: ${{ steps.pin.outputs.vulkan_linux }}
+      matrix: ${{ steps.pin.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: pin
+        shell: bash
+        env:
+          TARGETS: ${{ github.event.inputs.targets || 'all' }}
+        run: |
+          set -euo pipefail
+          for k in repo commit cuda vulkan_windows vulkan_linux; do
+            echo "$k=$(jq -r ".qwentts.$k" versions.json)" >> "$GITHUB_OUTPUT"
+          done
+          commit=$(jq -r .qwentts.commit versions.json)
+          echo "short=${commit:0:7}" >> "$GITHUB_OUTPUT"
+          all='[{"target":"windows-x64","os":"windows-2022"},{"target":"linux-x64","os":"ubuntu-22.04"},{"target":"macos-arm64","os":"macos-15"}]'
+          if [ "$TARGETS" = "all" ]; then
+            m="$all"
+          else
+            m=$(jq -c --arg t "$TARGETS" '[.[] | select(.target as $x | ($t | split(",") | map(gsub("^\\s+|\\s+$"; "")) | index($x)))]' <<< "$all")
+          fi
+          echo "matrix={\"include\":$m}" >> "$GITHUB_OUTPUT"
+          echo "Building: $m"
+
+  windows-x64:
+    needs: plan
+    if: contains(needs.plan.outputs.matrix, 'windows-x64')
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      NAME: qwentts-${{ needs.plan.outputs.short }}-windows-x64
+      CUDA_VER: ${{ needs.plan.outputs.cuda }}
+      VULKAN_VERSION: ${{ needs.plan.outputs.vulkan_windows }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: runtimes
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.repo }}
+          ref: ${{ needs.plan.outputs.commit }}
+          submodules: recursive
+          path: src
+
+      - name: Install CUDA toolkit (NVIDIA redistributable archives)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $json = Invoke-RestMethod "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_$env:CUDA_VER.json"
+          $mm = ($env:CUDA_VER -split '\.')[0..1] -join '.'
+          $root = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$mm"
+          New-Item -ItemType Directory -Force $root, "$env:RUNNER_TEMP\cuda" | Out-Null
+          foreach ($c in 'cuda_cudart','cuda_nvcc','cuda_nvrtc','libcublas','cuda_nvtx','cuda_profiler_api','visual_studio_integration','cuda_cccl','cuda_nvml_dev') {
+            $rel = $json.$c.'windows-x86_64'.relative_path
+            $zip = "$env:RUNNER_TEMP\cuda\$c.zip"
+            curl.exe -sSL -o $zip "https://developer.download.nvidia.com/compute/cuda/redist/$rel"
+            Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\cuda\$c"
+            $inner = Get-ChildItem "$env:RUNNER_TEMP\cuda\$c" -Directory | Select-Object -First 1
+            Copy-Item "$($inner.FullName)\*" $root -Recurse -Force
+          }
+          "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$root\bin\nvcc.exe" --version
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          curl.exe -sSL -o "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install | Out-Host
+          "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_VERSION" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "C:\VulkanSDK\$env:VULKAN_VERSION\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Ninja
+        run: choco install ninja -y --no-progress
+
+      - name: Build (CPU variants, Vulkan and CUDA as loadable backends)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S src -B build -G "Ninja Multi-Config" ^
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON ^
+            -DGGML_VULKAN=ON -DGGML_CUDA=ON || exit /b 1
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% || exit /b 1
+          dir build\Release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = "build\Release"
+          $common = Get-ChildItem $out -File | Where-Object { ($_.Extension -in '.exe', '.dll') -and $_.Name -ne 'test-abi-c.exe' -and $_.Name -ne 'ggml-cuda.dll' }
+          foreach ($variant in 'lite', 'cuda') {
+            $dir = if ($variant -eq 'lite') { $env:NAME } else { "$env:NAME-cuda12" }
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $common | Copy-Item -Destination $dir
+            if ($variant -eq 'cuda') {
+              Copy-Item "$out\ggml-cuda.dll" $dir
+              Get-ChildItem "$env:CUDA_PATH\bin" -Include cudart64_*.dll, cublas64_*.dll, cublasLt64_*.dll -Recurse | Copy-Item -Destination $dir
+            }
+            Copy-Item src\LICENSE "$dir\LICENSE-qwentts.txt"; Copy-Item src\ggml\LICENSE "$dir\LICENSE-ggml.txt"
+            Copy-Item runtimes\THIRD_PARTY_NOTICES.md $dir
+            @("upstream: ${{ needs.plan.outputs.repo }}@${{ needs.plan.outputs.commit }}", "ggml: $(git -C src\ggml rev-parse HEAD)",
+              "backends: CPU (all x86 variants), Vulkan $env:VULKAN_VERSION$(if ($variant -eq 'cuda') { ", CUDA $env:CUDA_VER" })",
+              "built: $(Get-Date -Format o) on windows-2022 (MSVC)") | Set-Content "$dir\BUILDINFO.txt"
+            Compress-Archive -Path "$dir\*" -DestinationPath "$dir.zip"
+            Get-Item "$dir.zip" | ForEach-Object { "{0} {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.NAME }}.zip
+          archive: false
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.NAME }}-cuda12.zip
+          archive: false
+
+  linux-x64:
+    needs: plan
+    if: contains(needs.plan.outputs.matrix, 'linux-x64')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    container: nvidia/cuda:${{ needs.plan.outputs.cuda }}-devel-ubuntu22.04
+    env:
+      NAME: qwentts-${{ needs.plan.outputs.short }}-linux-x64
+      VULKAN_VERSION: ${{ needs.plan.outputs.vulkan_linux }}
+    steps:
+      - name: Install build tools and the Vulkan SDK
+        run: |
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git ca-certificates cmake ninja-build g++ wget gnupg zstd > /dev/null
+          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc | gpg --dearmor -o /usr/share/keyrings/lunarg.gpg
+          echo "deb [signed-by=/usr/share/keyrings/lunarg.gpg] https://packages.lunarg.com/vulkan/$VULKAN_VERSION jammy main" > /etc/apt/sources.list.d/lunarg-vulkan.list
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends vulkan-sdk > /dev/null
+
+      - uses: actions/checkout@v7
+        with:
+          path: runtimes
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.repo }}
+          ref: ${{ needs.plan.outputs.commit }}
+          submodules: recursive
+          path: src
+
+      - name: Build (CPU variants, Vulkan and CUDA as loadable backends)
+        shell: bash
+        run: |
+          set -eu
+          git config --global --add safe.directory '*'
+          cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_VULKAN=ON -DGGML_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
+            -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -lcuda" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -lcuda" \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN'
+          cmake --build build -j "$(nproc)"
+          ls -la build | grep -E '\.so|qwen|tts|quantize' || true
+
+      - name: Package
+        shell: bash
+        run: |
+          set -eu
+          major=$(echo "${{ needs.plan.outputs.cuda }}" | cut -d. -f1)
+          for variant in lite cuda; do
+            dir="$NAME"; [ "$variant" = cuda ] && dir="$NAME-cuda12"
+            mkdir -p "$dir"
+            for f in qwen-tts qwen-codec tts-server quantize; do cp build/$f "$dir/"; done
+            find build -maxdepth 1 -name 'lib*.so*' ! -name '*ggml-cuda*' -exec cp -P {} "$dir/" \;
+            if [ "$variant" = cuda ]; then
+              cp -P build/libggml-cuda.so* "$dir/"
+              for l in libcudart libcublas libcublasLt; do cp -L /usr/local/cuda/lib64/$l.so.$major "$dir/"; done
+            fi
+            cp src/LICENSE "$dir/LICENSE-qwentts.txt"; cp src/ggml/LICENSE "$dir/LICENSE-ggml.txt"
+            cp runtimes/THIRD_PARTY_NOTICES.md "$dir/"
+            {
+              echo "upstream: ${{ needs.plan.outputs.repo }}@${{ needs.plan.outputs.commit }}"
+              echo "ggml: $(git -C src/ggml rev-parse HEAD)"
+              echo "backends: CPU (all x86 variants), Vulkan $VULKAN_VERSION$([ "$variant" = cuda ] && echo ", CUDA ${{ needs.plan.outputs.cuda }}")"
+              echo "built: $(date -u +%FT%TZ) on ubuntu 22.04 (glibc 2.35), gcc $(gcc -dumpversion)"
+            } > "$dir/BUILDINFO.txt"
+            tar -czf "$dir.tar.gz" "$dir"
+            ls -la "$dir.tar.gz"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.NAME }}.tar.gz
+          archive: false
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.NAME }}-cuda12.tar.gz
+          archive: false
+
+  macos-arm64:
+    needs: plan
+    if: contains(needs.plan.outputs.matrix, 'macos-arm64')
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      NAME: qwentts-${{ needs.plan.outputs.short }}-macos-arm64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: runtimes
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.repo }}
+          ref: ${{ needs.plan.outputs.commit }}
+          submodules: recursive
+          path: src
+
+      - name: Build (Metal)
+        run: |
+          set -eu
+          cmake -S src -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+            -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='@loader_path'
+          cmake --build build --config Release -j "$(sysctl -n hw.logicalcpu)"
+          ls -la build | grep -E 'dylib|qwen|tts|quantize' || true
+
+      - name: Package
+        run: |
+          set -eu
+          mkdir -p "$NAME"
+          for f in qwen-tts qwen-codec tts-server quantize; do cp build/$f "$NAME/"; done
+          find build -maxdepth 1 -name '*.dylib' -exec cp -P {} "$NAME/" \;
+          cp src/LICENSE "$NAME/LICENSE-qwentts.txt"; cp src/ggml/LICENSE "$NAME/LICENSE-ggml.txt"
+          cp runtimes/THIRD_PARTY_NOTICES.md "$NAME/"
+          {
+            echo "upstream: ${{ needs.plan.outputs.repo }}@${{ needs.plan.outputs.commit }}"
+            echo "ggml: $(git -C src/ggml rev-parse HEAD)"
+            echo "backends: CPU, Metal (embedded library), macOS 13.3+"
+            echo "built: $(date -u +%FT%TZ) on macos-15"
+          } > "$NAME/BUILDINFO.txt"
+          tar -czf "$NAME.tar.gz" "$NAME"
+          ls -la "$NAME.tar.gz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.NAME }}.tar.gz
+          archive: false
+
+  release:
+    needs: [plan, windows-x64, linux-x64, macos-arm64]
+    if: always() && !cancelled() && !contains(needs.*.result, 'failure') && (github.ref_type == 'tag' || github.event.inputs.release == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('qwentts-{0}', needs.plan.outputs.short) }}
+        run: |
+          set -eu
+          cd dist
+          ls -la
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          {
+            echo "qwentts.cpp ${{ needs.plan.outputs.repo }}@${{ needs.plan.outputs.commit }}"
+            echo
+            echo "- windows-x64: CPU (x86 variants) + Vulkan. The -cuda12 package adds the CUDA ${{ needs.plan.outputs.cuda }} backend and its runtime DLLs."
+            echo "- linux-x64: same, built on Ubuntu 22.04 (glibc 2.35). Vulkan needs libvulkan1 and a driver."
+            echo "- macos-arm64: Metal, macOS 13.3 or later."
+            echo
+            echo "Verify downloads with SHA256SUMS.txt."
+          } > ../notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file ../notes.md ./*

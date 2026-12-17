@@ -1,0 +1,9 @@
+{
+  "qwentts": {
+    "repo": "ServeurpersoCom/qwentts.cpp",
+    "commit": "f7e9ad57e01b2fb6a3f55785d683e09a19cc0153",
+    "cuda": "12.8.1",
+    "vulkan_windows": "1.4.357.0",
+    "vulkan_linux": "1.3.296"
+  }
+}
