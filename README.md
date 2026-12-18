@@ -11,9 +11,9 @@ GGML 계열 추론 런타임을 Windows·Linux·macOS용으로 미리 빌드해 
 | 파일 | 내용 |
 | --- | --- |
 | `qwentts-<commit>-windows-x64.zip` | CPU(x86 변형 전부, 실행할 때 CPU에 맞는 것을 고름) + Vulkan |
-| `qwentts-<commit>-windows-x64-cuda12.zip` | 위 + CUDA 12.8 백엔드와 CUDA 런타임 DLL (NVIDIA GPU) |
+| `qwentts-<commit>-windows-x64-cuda12.zip` | 위와 같은 파일 + CUDA 12.8 백엔드와 CUDA 런타임 DLL (NVIDIA GPU) |
 | `qwentts-<commit>-linux-x64.tar.gz` | CPU + Vulkan, Ubuntu 22.04(glibc 2.35)에서 빌드 |
-| `qwentts-<commit>-linux-x64-cuda12.tar.gz` | 위 + CUDA 12.8 백엔드와 CUDA 런타임 라이브러리 |
+| `qwentts-<commit>-linux-x64-cuda12.tar.gz` | 위와 같은 파일 + CUDA 12.8 백엔드와 CUDA 런타임 라이브러리 |
 | `qwentts-<commit>-macos-arm64.tar.gz` | Apple Silicon Metal, macOS 13.3 이상 |
 | `SHA256SUMS.txt` | 위 파일들의 SHA-256 |
 
@@ -25,6 +25,12 @@ GGML 계열 추론 런타임을 Windows·Linux·macOS용으로 미리 빌드해 
 
 - 직접 실행: Actions → **Build qwentts.cpp** → Run workflow. `targets`에 `all` 또는 `windows-x64,linux-x64,macos-arm64` 중 일부, `release`를 켜면 `qwentts-<commit>` 릴리스를 만듭니다.
 - 태그: `qwentts-*` 태그를 푸시하면 전부 빌드해 그 태그로 릴리스합니다 (같은 커밋을 다시 빌드할 때는 `qwentts-<commit>-r2`처럼).
+
+빌드할 때마다 CUDA까지 모든 패키지를 만들고, 릴리스는 다섯 패키지가 모두 성공했을 때만 나갑니다. 그래서 어떤 버전에 CUDA 패키지가 빠지거나 다른 커밋의 패키지가 섞이지 않습니다. `targets`로 일부만 고르면 시험 빌드만 되고, 이때 `release`를 켜면 거부됩니다.
+
+- OS마다 CPU·Vulkan 작업과 CUDA 백엔드 작업이 동시에 돕니다. CUDA 패키지는 CPU·Vulkan 패키지 파일에 CUDA 백엔드와 런타임을 더해 만들어서, 두 패키지의 공통 파일이 똑같습니다. 다른 ggml 커밋에서 나온 백엔드를 섞으려 하면 빌드가 실패합니다.
+- 작업마다 컴파일 캐시(ccache)를 씁니다. ccache는 공식 릴리스를 `versions.json`에 적힌 SHA-256으로 확인해 받습니다.
+- 걸리는 시간 (무료 4코어 러너): CPU·Vulkan 패키지는 10분 안팎입니다. CUDA 백엔드는 캐시가 없거나 ggml의 공통 헤더(`ggml.h`, `common.cuh`)가 바뀌면 1시간 반쯤, 같은 커밋을 다시 빌드하거나 ggml 변경이 일부 파일에 그치면 몇 분입니다.
 
 업스트림을 올릴 때는 `versions.json`의 `commit`을 바꾸고, 새 커밋으로 실제 생성 품질을 확인한 뒤 릴리스합니다.
 

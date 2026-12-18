@@ -1,11 +1,18 @@
 name: Build qwentts.cpp
 
 # Builds only when started by hand or when a qwentts-* tag is pushed, never on ordinary commits.
+# Every run builds every package of the pinned commit, CUDA included, and a release is published only when
+# all of them built: a release never lacks a package or mixes packages from different commits.
+#
+# Per OS, the CPU+Vulkan package and the CUDA backend build in parallel jobs; the CUDA package is the
+# CPU+Vulkan package plus the CUDA backend and runtime, so the files the two packages share are identical.
+# Each compile job keeps a ccache cache: rebuilding the same commit, or a commit whose ggml changes do not
+# touch what a file includes, takes minutes instead of the full build.
 on:
   workflow_dispatch:
     inputs:
       targets:
-        description: "all, or a comma list of: windows-x64, linux-x64, macos-arm64"
+        description: "all, or a comma list of: windows-x64, linux-x64, macos-arm64 (a release needs all)"
         default: all
       release:
         description: "Publish the builds as a GitHub release (tag qwentts-<commit>)"
@@ -17,6 +24,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # ccache settings for every compile job (CCACHE_DIR and CCACHE_BASEDIR are set by .github/scripts/ccache.*)
+  CCACHE_COMPILERCHECK: content
+  CCACHE_SLOPPINESS: time_macros
+
 jobs:
   plan:
     runs-on: ubuntu-latest
@@ -27,7 +39,11 @@ jobs:
       cuda: ${{ steps.pin.outputs.cuda }}
       vulkan_windows: ${{ steps.pin.outputs.vulkan_windows }}
       vulkan_linux: ${{ steps.pin.outputs.vulkan_linux }}
-      matrix: ${{ steps.pin.outputs.matrix }}
+      ccache: ${{ steps.pin.outputs.ccache }}
+      ccache_windows: ${{ steps.pin.outputs.ccache_windows }}
+      ccache_linux: ${{ steps.pin.outputs.ccache_linux }}
+      ccache_macos: ${{ steps.pin.outputs.ccache_macos }}
+      targets: ${{ steps.pin.outputs.targets }}
     steps:
       - uses: actions/checkout@v7
 
@@ -35,6 +51,7 @@ jobs:
         shell: bash
         env:
           TARGETS: ${{ github.event.inputs.targets || 'all' }}
+          RELEASE: ${{ github.ref_type == 'tag' || github.event.inputs.release == 'true' }}
         run: |
           set -euo pipefail
           for k in repo commit cuda vulkan_windows vulkan_linux; do
@@ -42,24 +59,127 @@ jobs:
           done
           commit=$(jq -r .qwentts.commit versions.json)
           echo "short=${commit:0:7}" >> "$GITHUB_OUTPUT"
-          all='[{"target":"windows-x64","os":"windows-2022"},{"target":"linux-x64","os":"ubuntu-22.04"},{"target":"macos-arm64","os":"macos-15"}]'
-          if [ "$TARGETS" = "all" ]; then
-            m="$all"
+          echo "ccache=$(jq -r .ccache.version versions.json)" >> "$GITHUB_OUTPUT"
+          for k in windows linux macos; do
+            echo "ccache_$k=$(jq -r ".ccache.sha256.$k" versions.json)" >> "$GITHUB_OUTPUT"
+          done
+          all="windows-x64,linux-x64,macos-arm64"
+          if [ "$TARGETS" = all ]; then
+            targets=$all
           else
-            m=$(jq -c --arg t "$TARGETS" '[.[] | select(.target as $x | ($t | split(",") | map(gsub("^\\s+|\\s+$"; "")) | index($x)))]' <<< "$all")
+            targets=""
+            for t in $(echo "$TARGETS" | tr ',' ' '); do
+              case ",$all," in
+                *",$t,"*) targets="${targets:+$targets,}$t" ;;
+                *) echo "::error::unknown target '$t' (choose from $all)"; exit 1 ;;
+              esac
+            done
           fi
-          echo "matrix={\"include\":$m}" >> "$GITHUB_OUTPUT"
-          echo "Building: $m"
+          if [ "$RELEASE" = true ] && [ "$targets" != "$all" ]; then
+            echo "::error::a release needs every package: run with targets=all"
+            exit 1
+          fi
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "Building: $targets (release: $RELEASE)"
 
   windows-x64:
     needs: plan
-    if: contains(needs.plan.outputs.matrix, 'windows-x64')
+    if: contains(needs.plan.outputs.targets, 'windows-x64')
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      NAME: qwentts-${{ needs.plan.outputs.short }}-windows-x64
+      VULKAN_VERSION: ${{ needs.plan.outputs.vulkan_windows }}
+      CCACHE_VERSION: ${{ needs.plan.outputs.ccache }}
+      CCACHE_SHA256: ${{ needs.plan.outputs.ccache_windows }}
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: runtimes
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.repo }}
+          ref: ${{ needs.plan.outputs.commit }}
+          submodules: recursive
+          path: src
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          curl.exe -sSL -o "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install | Out-Host
+          "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_VERSION" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "C:\VulkanSDK\$env:VULKAN_VERSION\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Ninja and ccache
+        shell: pwsh
+        run: |
+          choco install ninja -y --no-progress
+          ./runtimes/.github/scripts/ccache.ps1
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-windows-x64-lite-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-windows-x64-lite-
+
+      - name: Build (CPU variants and Vulkan as loadable backends)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S src -B build -G "Ninja Multi-Config" ^
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON ^
+            -DGGML_VULKAN=ON -DGGML_CUDA=OFF ^
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache || exit /b 1
+          ccache -z
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% || exit /b 1
+          ccache -s
+
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() }}
+        with:
+          path: .ccache
+          key: ccache-windows-x64-lite-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = "build\Release"
+          New-Item -ItemType Directory $env:NAME | Out-Null
+          # the four programs and the ggml libraries; build tools such as vulkan-shaders-gen stay out
+          foreach ($exe in 'qwen-tts', 'qwen-codec', 'tts-server', 'quantize') { Copy-Item "$out\$exe.exe" $env:NAME }
+          Get-ChildItem $out -Filter *.dll | Copy-Item -Destination $env:NAME
+          Copy-Item src\LICENSE "$env:NAME\LICENSE-qwentts.txt"; Copy-Item src\ggml\LICENSE "$env:NAME\LICENSE-ggml.txt"
+          Copy-Item runtimes\THIRD_PARTY_NOTICES.md $env:NAME
+          @("upstream: ${{ needs.plan.outputs.repo }}@${{ needs.plan.outputs.commit }}", "ggml: $(git -C src\ggml rev-parse HEAD)",
+            "backends: CPU (all x86 variants), Vulkan $env:VULKAN_VERSION",
+            "built: $(Get-Date -Format o) on windows-2022 (MSVC)") | Set-Content "$env:NAME\BUILDINFO.txt"
+          # --help exits 1 after printing the usage; a missing DLL stops it before it prints anything
+          $usage = & "$env:NAME\qwen-tts.exe" --help 2>&1 | Out-String
+          if ($usage -notmatch 'Usage:') { throw "qwen-tts.exe does not start from the package (exit $LASTEXITCODE): $usage" }
+          $global:LASTEXITCODE = 0
+          Compress-Archive -Path "$env:NAME\*" -DestinationPath "$env:NAME.zip"
+          Get-ChildItem $env:NAME | ForEach-Object { "{0,10:N1} MB  {1}" -f ($_.Length / 1MB), $_.Name }
+          Get-Item "$env:NAME.zip" | ForEach-Object { "{0} {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.NAME }}.zip
+          archive: false
+
+  windows-x64-cuda-backend:
+    needs: plan
+    if: contains(needs.plan.outputs.targets, 'windows-x64')
     runs-on: windows-2022
     timeout-minutes: 300
     env:
-      NAME: qwentts-${{ needs.plan.outputs.short }}-windows-x64
       CUDA_VER: ${{ needs.plan.outputs.cuda }}
-      VULKAN_VERSION: ${{ needs.plan.outputs.vulkan_windows }}
+      CCACHE_VERSION: ${{ needs.plan.outputs.ccache }}
+      CCACHE_SHA256: ${{ needs.plan.outputs.ccache_windows }}
+      CCACHE_MAXSIZE: 3G
     steps:
       - uses: actions/checkout@v7
         with:
@@ -92,54 +212,90 @@ jobs:
           "CUDA_PATH=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           & "$root\bin\nvcc.exe" --version
 
-      - name: Install Vulkan SDK
+      - name: Install Ninja and ccache
         shell: pwsh
         run: |
-          curl.exe -sSL -o "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
-          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install | Out-Host
-          "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_VERSION" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "C:\VulkanSDK\$env:VULKAN_VERSION\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          choco install ninja -y --no-progress
+          ./runtimes/.github/scripts/ccache.ps1
 
-      - name: Install Ninja
-        run: choco install ninja -y --no-progress
+      - uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-windows-x64-cuda-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-windows-x64-cuda-
 
-      - name: Build (CPU variants, Vulkan and CUDA as loadable backends)
+      - name: Build the CUDA backend
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           cmake -S src -B build -G "Ninja Multi-Config" ^
             -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON ^
-            -DGGML_VULKAN=ON -DGGML_CUDA=ON || exit /b 1
-          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% || exit /b 1
-          dir build\Release
+            -DGGML_VULKAN=OFF -DGGML_CUDA=ON ^
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache ^
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache || exit /b 1
+          ccache -z
+          cmake --build build --config Release --target ggml-cuda -j %NUMBER_OF_PROCESSORS% || exit /b 1
+          ccache -s
 
-      - name: Package
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() }}
+        with:
+          path: .ccache
+          key: ccache-windows-x64-cuda-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Collect the backend and the CUDA runtime
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $out = "build\Release"
-          $common = Get-ChildItem $out -File | Where-Object { ($_.Extension -in '.exe', '.dll') -and $_.Name -ne 'test-abi-c.exe' -and $_.Name -ne 'ggml-cuda.dll' }
-          foreach ($variant in 'lite', 'cuda') {
-            $dir = if ($variant -eq 'lite') { $env:NAME } else { "$env:NAME-cuda12" }
-            New-Item -ItemType Directory -Force $dir | Out-Null
-            $common | Copy-Item -Destination $dir
-            if ($variant -eq 'cuda') {
-              Copy-Item "$out\ggml-cuda.dll" $dir
-              Get-ChildItem "$env:CUDA_PATH\bin" -Include cudart64_*.dll, cublas64_*.dll, cublasLt64_*.dll -Recurse | Copy-Item -Destination $dir
-            }
-            Copy-Item src\LICENSE "$dir\LICENSE-qwentts.txt"; Copy-Item src\ggml\LICENSE "$dir\LICENSE-ggml.txt"
-            Copy-Item runtimes\THIRD_PARTY_NOTICES.md $dir
-            @("upstream: ${{ needs.plan.outputs.repo }}@${{ needs.plan.outputs.commit }}", "ggml: $(git -C src\ggml rev-parse HEAD)",
-              "backends: CPU (all x86 variants), Vulkan $env:VULKAN_VERSION$(if ($variant -eq 'cuda') { ", CUDA $env:CUDA_VER" })",
-              "built: $(Get-Date -Format o) on windows-2022 (MSVC)") | Set-Content "$dir\BUILDINFO.txt"
-            Compress-Archive -Path "$dir\*" -DestinationPath "$dir.zip"
-            Get-Item "$dir.zip" | ForEach-Object { "{0} {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
-          }
+          New-Item -ItemType Directory cuda-backend | Out-Null
+          Copy-Item build\Release\ggml-cuda.dll cuda-backend
+          Get-ChildItem "$env:CUDA_PATH\bin" -Include cudart64_*.dll, cublas64_*.dll, cublasLt64_*.dll -Recurse | Copy-Item -Destination cuda-backend
+          @("ggml: $(git -C src\ggml rev-parse HEAD)",
+            "cuda backend built: $(Get-Date -Format o) on windows-2022 (MSVC, CUDA $env:CUDA_VER)") | Set-Content cuda-backend\CUDA-BUILDINFO.txt
+          Get-ChildItem cuda-backend | ForEach-Object { "{0,10:N1} MB  {1}" -f ($_.Length / 1MB), $_.Name }
 
       - uses: actions/upload-artifact@v7
         with:
-          path: ${{ env.NAME }}.zip
-          archive: false
+          name: cuda-backend-windows-x64
+          path: cuda-backend
+          retention-days: 3
+
+  windows-x64-cuda12:
+    needs: [plan, windows-x64, windows-x64-cuda-backend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NAME: qwentts-${{ needs.plan.outputs.short }}-windows-x64
+      CUDA_VER: ${{ needs.plan.outputs.cuda }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.NAME }}.zip
+          skip-decompress: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: cuda-backend-windows-x64
+          path: cuda-backend
+
+      - name: Package (the CPU and Vulkan package plus the CUDA backend and runtime)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir pkg
+          unzip -q "$NAME.zip" -d pkg
+          tr -d '\r' < pkg/BUILDINFO.txt > info.txt
+          tr -d '\r' < cuda-backend/CUDA-BUILDINFO.txt > cuda-info.txt
+          if [ "$(grep '^ggml:' info.txt)" != "$(grep '^ggml:' cuda-info.txt)" ]; then
+            echo "::error::the CUDA backend and the CPU+Vulkan package come from different ggml commits"
+            cat info.txt cuda-info.txt
+            exit 1
+          fi
+          cp cuda-backend/*.dll pkg/
+          { sed "s/^\(backends: .*\)$/\1, CUDA $CUDA_VER/" info.txt; grep -v '^ggml:' cuda-info.txt; } | sed 's/$/\r/' > pkg/BUILDINFO.txt
+          (cd pkg && zip -q -X -r "../$NAME-cuda12.zip" .)
+          unzip -l "$NAME-cuda12.zip"
+          cat pkg/BUILDINFO.txt
 
       - uses: actions/upload-artifact@v7
         with:
@@ -148,20 +304,23 @@ jobs:
 
   linux-x64:
     needs: plan
-    if: contains(needs.plan.outputs.matrix, 'linux-x64')
+    if: contains(needs.plan.outputs.targets, 'linux-x64')
     runs-on: ubuntu-22.04
-    timeout-minutes: 300
-    container: nvidia/cuda:${{ needs.plan.outputs.cuda }}-devel-ubuntu22.04
+    timeout-minutes: 120
+    container: ubuntu:22.04
     env:
       NAME: qwentts-${{ needs.plan.outputs.short }}-linux-x64
       VULKAN_VERSION: ${{ needs.plan.outputs.vulkan_linux }}
+      CCACHE_VERSION: ${{ needs.plan.outputs.ccache }}
+      CCACHE_SHA256: ${{ needs.plan.outputs.ccache_linux }}
+      CCACHE_MAXSIZE: 1G
     steps:
       - name: Install build tools and the Vulkan SDK
         run: |
           set -eu
           export DEBIAN_FRONTEND=noninteractive
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends git ca-certificates cmake ninja-build g++ wget gnupg zstd > /dev/null
+          apt-get install -y -qq --no-install-recommends git ca-certificates cmake ninja-build g++ wget curl gnupg zstd > /dev/null
           wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc | gpg --dearmor -o /usr/share/keyrings/lunarg.gpg
           echo "deb [signed-by=/usr/share/keyrings/lunarg.gpg] https://packages.lunarg.com/vulkan/$VULKAN_VERSION jammy main" > /etc/apt/sources.list.d/lunarg-vulkan.list
           apt-get update -qq
@@ -178,50 +337,179 @@ jobs:
           submodules: recursive
           path: src
 
-      - name: Build (CPU variants, Vulkan and CUDA as loadable backends)
+      - name: Install ccache
+        run: bash runtimes/.github/scripts/ccache.sh
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-linux-x64-lite-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-linux-x64-lite-
+
+      - name: Build (CPU variants and Vulkan as loadable backends)
         shell: bash
         run: |
           set -eu
           git config --global --add safe.directory '*'
           cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
-            -DGGML_VULKAN=ON -DGGML_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
-            -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -lcuda" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -lcuda" \
+            -DGGML_VULKAN=ON -DGGML_CUDA=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN'
+          ccache -z
           cmake --build build -j "$(nproc)"
-          ls -la build | grep -E '\.so|qwen|tts|quantize' || true
+          ccache -s
+
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() }}
+        with:
+          path: .ccache
+          key: ccache-linux-x64-lite-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Package
         shell: bash
         run: |
           set -eu
-          major=$(echo "${{ needs.plan.outputs.cuda }}" | cut -d. -f1)
-          for variant in lite cuda; do
-            dir="$NAME"; [ "$variant" = cuda ] && dir="$NAME-cuda12"
-            mkdir -p "$dir"
-            for f in qwen-tts qwen-codec tts-server quantize; do cp build/$f "$dir/"; done
-            find build -maxdepth 1 -name 'lib*.so*' ! -name '*ggml-cuda*' -exec cp -P {} "$dir/" \;
-            if [ "$variant" = cuda ]; then
-              cp -P build/libggml-cuda.so* "$dir/"
-              for l in libcudart libcublas libcublasLt; do cp -L /usr/local/cuda/lib64/$l.so.$major "$dir/"; done
-            fi
-            cp src/LICENSE "$dir/LICENSE-qwentts.txt"; cp src/ggml/LICENSE "$dir/LICENSE-ggml.txt"
-            cp runtimes/THIRD_PARTY_NOTICES.md "$dir/"
-            {
-              echo "upstream: ${{ needs.plan.outputs.repo }}@${{ needs.plan.outputs.commit }}"
-              echo "ggml: $(git -C src/ggml rev-parse HEAD)"
-              echo "backends: CPU (all x86 variants), Vulkan $VULKAN_VERSION$([ "$variant" = cuda ] && echo ", CUDA ${{ needs.plan.outputs.cuda }}")"
-              echo "built: $(date -u +%FT%TZ) on ubuntu 22.04 (glibc 2.35), gcc $(gcc -dumpversion)"
-            } > "$dir/BUILDINFO.txt"
-            tar -czf "$dir.tar.gz" "$dir"
-            ls -la "$dir.tar.gz"
-          done
+          mkdir -p "$NAME"
+          for f in qwen-tts qwen-codec tts-server quantize; do cp build/$f "$NAME/"; done
+          find build -maxdepth 1 -name 'lib*.so*' -exec cp -P {} "$NAME/" \;
+          cp src/LICENSE "$NAME/LICENSE-qwentts.txt"; cp src/ggml/LICENSE "$NAME/LICENSE-ggml.txt"
+          cp runtimes/THIRD_PARTY_NOTICES.md "$NAME/"
+          {
+            echo "upstream: ${{ needs.plan.outputs.repo }}@${{ needs.plan.outputs.commit }}"
+            echo "ggml: $(git -C src/ggml rev-parse HEAD)"
+            echo "backends: CPU (all x86 variants), Vulkan $VULKAN_VERSION"
+            echo "built: $(date -u +%FT%TZ) on ubuntu 22.04 (glibc 2.35), gcc $(gcc -dumpversion)"
+          } > "$NAME/BUILDINFO.txt"
+          # --help exits 1 after printing the usage; a missing library stops it before it prints anything
+          usage=$("$NAME/qwen-tts" --help 2>&1 || true)
+          case "$usage" in *Usage:*) ;; *) echo "::error::qwen-tts does not start from the package: $usage"; exit 1 ;; esac
+          tar --owner=0 --group=0 --numeric-owner -czf "$NAME.tar.gz" "$NAME"
+          ls -la "$NAME" "$NAME.tar.gz"
 
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ env.NAME }}.tar.gz
           archive: false
+
+  linux-x64-cuda-backend:
+    needs: plan
+    if: contains(needs.plan.outputs.targets, 'linux-x64')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    container: nvidia/cuda:${{ needs.plan.outputs.cuda }}-devel-ubuntu22.04
+    env:
+      CUDA_VER: ${{ needs.plan.outputs.cuda }}
+      CCACHE_VERSION: ${{ needs.plan.outputs.ccache }}
+      CCACHE_SHA256: ${{ needs.plan.outputs.ccache_linux }}
+      CCACHE_MAXSIZE: 3G
+    steps:
+      - name: Install build tools
+        run: |
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git ca-certificates cmake ninja-build g++ curl zstd > /dev/null
+
+      - uses: actions/checkout@v7
+        with:
+          path: runtimes
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.repo }}
+          ref: ${{ needs.plan.outputs.commit }}
+          submodules: recursive
+          path: src
+
+      - name: Install ccache
+        run: bash runtimes/.github/scripts/ccache.sh
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-linux-x64-cuda-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-linux-x64-cuda-
+
+      - name: Build the CUDA backend
+        shell: bash
+        run: |
+          set -eu
+          git config --global --add safe.directory '*'
+          cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_VULKAN=OFF -DGGML_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -lcuda" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -lcuda" \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN'
+          ccache -z
+          cmake --build build --target ggml-cuda -j "$(nproc)"
+          ccache -s
+
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() }}
+        with:
+          path: .ccache
+          key: ccache-linux-x64-cuda-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Collect the backend and the CUDA runtime
+        shell: bash
+        run: |
+          set -eu
+          major=${CUDA_VER%%.*}
+          mkdir cuda-backend
+          cp -L build/libggml-cuda.so cuda-backend/
+          for l in libcudart libcublas libcublasLt; do cp -L /usr/local/cuda/lib64/$l.so.$major cuda-backend/; done
+          {
+            echo "ggml: $(git -C src/ggml rev-parse HEAD)"
+            echo "cuda backend built: $(date -u +%FT%TZ) on ubuntu 22.04, CUDA $CUDA_VER"
+          } > cuda-backend/CUDA-BUILDINFO.txt
+          ls -la cuda-backend
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cuda-backend-linux-x64
+          path: cuda-backend
+          retention-days: 3
+
+  linux-x64-cuda12:
+    needs: [plan, linux-x64, linux-x64-cuda-backend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NAME: qwentts-${{ needs.plan.outputs.short }}-linux-x64
+      CUDA_VER: ${{ needs.plan.outputs.cuda }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.NAME }}.tar.gz
+          skip-decompress: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: cuda-backend-linux-x64
+          path: cuda-backend
+
+      - name: Package (the CPU and Vulkan package plus the CUDA backend and runtime)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf "$NAME.tar.gz"
+          d="$NAME-cuda12"
+          mv "$NAME" "$d"
+          if [ "$(grep '^ggml:' "$d/BUILDINFO.txt")" != "$(grep '^ggml:' cuda-backend/CUDA-BUILDINFO.txt)" ]; then
+            echo "::error::the CUDA backend and the CPU+Vulkan package come from different ggml commits"
+            cat "$d/BUILDINFO.txt" cuda-backend/CUDA-BUILDINFO.txt
+            exit 1
+          fi
+          install -m 755 cuda-backend/*.so* "$d/"
+          { sed "s/^\(backends: .*\)$/\1, CUDA $CUDA_VER/" "$d/BUILDINFO.txt"; grep -v '^ggml:' cuda-backend/CUDA-BUILDINFO.txt; } > info.txt
+          mv info.txt "$d/BUILDINFO.txt"
+          tar --owner=0 --group=0 --numeric-owner -czf "$d.tar.gz" "$d"
+          tar -tvzf "$d.tar.gz"
+          cat "$d/BUILDINFO.txt"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -230,11 +518,14 @@ jobs:
 
   macos-arm64:
     needs: plan
-    if: contains(needs.plan.outputs.matrix, 'macos-arm64')
+    if: contains(needs.plan.outputs.targets, 'macos-arm64')
     runs-on: macos-15
     timeout-minutes: 120
     env:
       NAME: qwentts-${{ needs.plan.outputs.short }}-macos-arm64
+      CCACHE_VERSION: ${{ needs.plan.outputs.ccache }}
+      CCACHE_SHA256: ${{ needs.plan.outputs.ccache_macos }}
+      CCACHE_MAXSIZE: 1G
     steps:
       - uses: actions/checkout@v7
         with:
@@ -247,14 +538,31 @@ jobs:
           submodules: recursive
           path: src
 
+      - name: Install ccache
+        run: bash runtimes/.github/scripts/ccache.sh
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-macos-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-macos-arm64-
+
       - name: Build (Metal)
         run: |
           set -eu
           cmake -S src -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
             -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='@loader_path'
+          ccache -z
           cmake --build build --config Release -j "$(sysctl -n hw.logicalcpu)"
-          ls -la build | grep -E 'dylib|qwen|tts|quantize' || true
+          ccache -s
+
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() }}
+        with:
+          path: .ccache
+          key: ccache-macos-arm64-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Package
         run: |
@@ -270,8 +578,11 @@ jobs:
             echo "backends: CPU, Metal (embedded library), macOS 13.3+"
             echo "built: $(date -u +%FT%TZ) on macos-15"
           } > "$NAME/BUILDINFO.txt"
+          # --help exits 1 after printing the usage; a missing library stops it before it prints anything
+          usage=$("$NAME/qwen-tts" --help 2>&1 || true)
+          case "$usage" in *Usage:*) ;; *) echo "::error::qwen-tts does not start from the package: $usage"; exit 1 ;; esac
           tar -czf "$NAME.tar.gz" "$NAME"
-          ls -la "$NAME.tar.gz"
+          ls -la "$NAME" "$NAME.tar.gz"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -279,32 +590,42 @@ jobs:
           archive: false
 
   release:
-    needs: [plan, windows-x64, linux-x64, macos-arm64]
-    if: always() && !cancelled() && !contains(needs.*.result, 'failure') && (github.ref_type == 'tag' || github.event.inputs.release == 'true')
+    # No always(): the release runs only when every package job succeeded; a failed or skipped one blocks it.
+    needs: [plan, windows-x64, windows-x64-cuda12, linux-x64, linux-x64-cuda12, macos-arm64]
+    if: github.ref_type == 'tag' || github.event.inputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      # the packages were uploaded unzipped; skip-decompress keeps the .zip packages as they are
       - uses: actions/download-artifact@v8
         with:
+          pattern: qwentts-*
           path: dist
           merge-multiple: true
+          skip-decompress: true
 
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('qwentts-{0}', needs.plan.outputs.short) }}
+          SHORT: ${{ needs.plan.outputs.short }}
         run: |
           set -eu
           cd dist
           ls -la
+          expected="qwentts-$SHORT-windows-x64.zip qwentts-$SHORT-windows-x64-cuda12.zip qwentts-$SHORT-linux-x64.tar.gz qwentts-$SHORT-linux-x64-cuda12.tar.gz qwentts-$SHORT-macos-arm64.tar.gz"
+          for f in $expected; do
+            [ -f "$f" ] || { echo "::error::missing $f"; exit 1; }
+          done
+          [ "$(ls | wc -l)" -eq 5 ] || { echo "::error::expected exactly the 5 packages"; exit 1; }
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           {
             echo "qwentts.cpp ${{ needs.plan.outputs.repo }}@${{ needs.plan.outputs.commit }}"
             echo
-            echo "- windows-x64: CPU (x86 variants) + Vulkan. The -cuda12 package adds the CUDA ${{ needs.plan.outputs.cuda }} backend and its runtime DLLs."
-            echo "- linux-x64: same, built on Ubuntu 22.04 (glibc 2.35). Vulkan needs libvulkan1 and a driver."
+            echo "- windows-x64: CPU (x86 variants) + Vulkan. The -cuda12 package is the same files plus the CUDA ${{ needs.plan.outputs.cuda }} backend and its runtime DLLs."
+            echo "- linux-x64: the same, built on Ubuntu 22.04 (glibc 2.35). Vulkan needs libvulkan1 and a driver."
             echo "- macos-arm64: Metal, macOS 13.3 or later."
             echo
             echo "Verify downloads with SHA256SUMS.txt."
