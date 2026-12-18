@@ -206,6 +206,7 @@ jobs:
         with:
           path: ${{ env.NAME }}.zip
           archive: false
+          retention-days: 7   # the release keeps the published copy; this one is for testing a build
 
   windows-x64-cuda-backend:
     needs: plan
@@ -296,7 +297,7 @@ jobs:
         with:
           name: cuda-backend-windows-x64
           path: cuda-backend
-          retention-days: 3
+          retention-days: 1   # only the packaging job of the same run reads it
 
   windows-x64-cuda12:
     needs: [plan, windows-x64, windows-x64-cuda-backend]
@@ -339,6 +340,7 @@ jobs:
         with:
           path: ${{ env.NAME }}-cuda12.zip
           archive: false
+          retention-days: 7   # the release keeps the published copy; this one is for testing a build
 
   linux-x64:
     needs: plan
@@ -438,6 +440,7 @@ jobs:
         with:
           path: ${{ env.NAME }}.tar.gz
           archive: false
+          retention-days: 7   # the release keeps the published copy; this one is for testing a build
 
   linux-x64-cuda-backend:
     needs: plan
@@ -521,7 +524,7 @@ jobs:
         with:
           name: cuda-backend-linux-x64
           path: cuda-backend
-          retention-days: 3
+          retention-days: 1   # only the packaging job of the same run reads it
 
   linux-x64-cuda12:
     needs: [plan, linux-x64, linux-x64-cuda-backend]
@@ -564,6 +567,7 @@ jobs:
         with:
           path: ${{ env.NAME }}-cuda12.tar.gz
           archive: false
+          retention-days: 7   # the release keeps the published copy; this one is for testing a build
 
   macos-arm64:
     needs: plan
@@ -647,6 +651,7 @@ jobs:
         with:
           path: ${{ env.NAME }}.tar.gz
           archive: false
+          retention-days: 7   # the release keeps the published copy; this one is for testing a build
 
   release:
     # No always(): the release runs only when every package job succeeded; a failed or skipped one blocks it.
