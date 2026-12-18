@@ -131,7 +131,7 @@ jobs:
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           cmake -S src -B build -G "Ninja Multi-Config" ^
             -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON ^
-            -DGGML_VULKAN=ON -DGGML_CUDA=OFF ^
+            -DGGML_VULKAN=ON -DGGML_CUDA=OFF -DQWEN_SHARED=ON ^
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache || exit /b 1
           ccache -z
           cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% || exit /b 1
@@ -149,7 +149,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $out = "build\Release"
           New-Item -ItemType Directory $env:NAME | Out-Null
-          # the four programs and the ggml libraries; build tools such as vulkan-shaders-gen stay out
+          # the four programs, the qwen library (C API for bindings) and the ggml libraries;
+          # build tools such as vulkan-shaders-gen stay out
           foreach ($exe in 'qwen-tts', 'qwen-codec', 'tts-server', 'quantize') { Copy-Item "$out\$exe.exe" $env:NAME }
           Get-ChildItem $out -Filter *.dll | Copy-Item -Destination $env:NAME
           Copy-Item src\LICENSE "$env:NAME\LICENSE-qwentts.txt"; Copy-Item src\ggml\LICENSE "$env:NAME\LICENSE-ggml.txt"
@@ -160,6 +161,9 @@ jobs:
           # --help exits 1 after printing the usage; a missing DLL stops it before it prints anything
           $usage = & "$env:NAME\qwen-tts.exe" --help 2>&1 | Out-String
           if ($usage -notmatch 'Usage:') { throw "qwen-tts.exe does not start from the package (exit $LASTEXITCODE): $usage" }
+          # the qwen library loads from the package with its ggml dependencies and answers its C API
+          python runtimes\.github\scripts\check-qwen-lib.py (Resolve-Path "$env:NAME\qwen.dll").Path
+          if ($LASTEXITCODE -ne 0) { throw "qwen.dll does not load from the package" }
           $global:LASTEXITCODE = 0
           Compress-Archive -Path "$env:NAME\*" -DestinationPath "$env:NAME.zip"
           Get-ChildItem $env:NAME | ForEach-Object { "{0,10:N1} MB  {1}" -f ($_.Length / 1MB), $_.Name }
@@ -353,7 +357,7 @@ jobs:
           git config --global --add safe.directory '*'
           cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
-            -DGGML_VULKAN=ON -DGGML_CUDA=OFF \
+            -DGGML_VULKAN=ON -DGGML_CUDA=OFF -DQWEN_SHARED=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN'
           ccache -z
@@ -384,6 +388,9 @@ jobs:
           # --help exits 1 after printing the usage; a missing library stops it before it prints anything
           usage=$("$NAME/qwen-tts" --help 2>&1 || true)
           case "$usage" in *Usage:*) ;; *) echo "::error::qwen-tts does not start from the package: $usage"; exit 1 ;; esac
+          # the qwen library (C API for bindings) finds every library it links inside the package
+          ldd "$NAME/libqwen.so"
+          if ldd "$NAME/libqwen.so" | grep -q 'not found'; then echo "::error::libqwen.so misses a library"; exit 1; fi
           tar --owner=0 --group=0 --numeric-owner -czf "$NAME.tar.gz" "$NAME"
           ls -la "$NAME" "$NAME.tar.gz"
 
@@ -551,7 +558,7 @@ jobs:
         run: |
           set -eu
           cmake -S src -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
-            -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 -DQWEN_SHARED=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='@loader_path'
           ccache -z
@@ -581,6 +588,8 @@ jobs:
           # --help exits 1 after printing the usage; a missing library stops it before it prints anything
           usage=$("$NAME/qwen-tts" --help 2>&1 || true)
           case "$usage" in *Usage:*) ;; *) echo "::error::qwen-tts does not start from the package: $usage"; exit 1 ;; esac
+          # the qwen library loads from the package with its ggml dependencies and answers its C API
+          python3 runtimes/.github/scripts/check-qwen-lib.py "$PWD/$NAME/libqwen.dylib"
           tar -czf "$NAME.tar.gz" "$NAME"
           ls -la "$NAME" "$NAME.tar.gz"
 
