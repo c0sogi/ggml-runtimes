@@ -1,0 +1,35 @@
+name: Build qwenasr.cpp
+
+# Builds only when started by hand or when a qwenasr-* tag is pushed, never on ordinary commits.
+# The jobs are in build-runtime.yml, shared with the other runtimes. The packages carry the upstream
+# convert.py, so an installer can turn the official Qwen3-ASR checkpoint into the GGUF this build reads.
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "all, or a comma list of: windows-x64, linux-x64, macos-arm64 (a release needs all)"
+        default: all
+      release:
+        description: "Publish the builds as a GitHub release (tag qwenasr-<commit>)"
+        type: boolean
+        default: false
+  push:
+    tags: ["qwenasr-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-runtime.yml
+    permissions:
+      contents: write   # only the release job uses it
+    with:
+      runtime: qwenasr
+      lib: qwenasr
+      shared_option: QWENASR_SHARED
+      abi_prefix: qa
+      programs: qwenasr-transcribe asr-server quantize
+      extra: convert.py
+      targets: ${{ github.event.inputs.targets || 'all' }}
+      release: ${{ github.ref_type == 'tag' || github.event.inputs.release == 'true' }}
