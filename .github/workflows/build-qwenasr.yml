@@ -1,35 +1,52 @@
-name: Build qwenasr.cpp
+name: Build qwenasr.cpp (paused)
 
+# Paused. voice-narration now checks its narration with CrispASR, the engine meetdown uses, so no
+# installer downloads new qwenasr packages. The last release, qwenasr-9f13c16, stays for installs
+# that still use it, and versions.json keeps the qwenasr pin.
+#
+# The build is kept below as comments, exactly as it ran. To build again:
+#   1. Remove the leading "# " from each line of the commented "on:" block and "build" job.
+#   2. Delete the active "on:" block and the "paused" job, and drop "(paused)" from the name.
+# Until then, qwenasr-* tags build nothing and a manual run only prints a notice.
+#
 # Builds only when started by hand or when a qwenasr-* tag is pushed, never on ordinary commits.
 # The jobs are in build-runtime.yml, shared with the other runtimes. The packages carry the upstream
 # convert.py, so an installer can turn the official Qwen3-ASR checkpoint into the GGUF this build reads.
 on:
   workflow_dispatch:
-    inputs:
-      targets:
-        description: "all, or a comma list of: windows-x64, linux-x64, macos-arm64 (a release needs all)"
-        default: all
-      release:
-        description: "Publish the builds as a GitHub release (tag qwenasr-<commit>)"
-        type: boolean
-        default: false
-  push:
-    tags: ["qwenasr-*"]
+
+# on:
+#   workflow_dispatch:
+#     inputs:
+#       targets:
+#         description: "all, or a comma list of: windows-x64, linux-x64, macos-arm64 (a release needs all)"
+#         default: all
+#       release:
+#         description: "Publish the builds as a GitHub release (tag qwenasr-<commit>)"
+#         type: boolean
+#         default: false
+#   push:
+#     tags: ["qwenasr-*"]
 
 permissions:
   contents: read
 
 jobs:
-  build:
-    uses: ./.github/workflows/build-runtime.yml
-    permissions:
-      contents: write   # only the release job uses it
-    with:
-      runtime: qwenasr
-      lib: qwenasr
-      shared_option: QWENASR_SHARED
-      abi_prefix: qa
-      programs: qwenasr-transcribe asr-server quantize
-      extra: convert.py
-      targets: ${{ github.event.inputs.targets || 'all' }}
-      release: ${{ github.ref_type == 'tag' || github.event.inputs.release == 'true' }}
+  paused:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "qwenasr builds are paused. The comments at the top of .github/workflows/build-qwenasr.yml say how to restore them."
+
+#   build:
+#     uses: ./.github/workflows/build-runtime.yml
+#     permissions:
+#       contents: write   # only the release job uses it
+#     with:
+#       runtime: qwenasr
+#       lib: qwenasr
+#       shared_option: QWENASR_SHARED
+#       abi_prefix: qa
+#       programs: qwenasr-transcribe asr-server quantize
+#       extra: convert.py
+#       targets: ${{ github.event.inputs.targets || 'all' }}
+#       release: ${{ github.ref_type == 'tag' || github.event.inputs.release == 'true' }}

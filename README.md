@@ -5,7 +5,7 @@ GGML 계열 추론 런타임을 Windows·Linux·macOS용으로 미리 빌드해 
 | 런타임 | 업스트림 | 쓰는 곳 |
 | --- | --- | --- |
 | qwentts.cpp | [ServeurpersoCom/qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp) (MIT) | 보이스 클론 TTS (Qwen3-TTS) |
-| qwenasr.cpp | [ServeurpersoCom/qwenasr.cpp](https://github.com/ServeurpersoCom/qwenasr.cpp) (MIT) | 음성 인식 (Qwen3-ASR) |
+| qwenasr.cpp | [ServeurpersoCom/qwenasr.cpp](https://github.com/ServeurpersoCom/qwenasr.cpp) (MIT) | 음성 인식 (Qwen3-ASR). 빌드를 멈췄습니다 (아래 참고) |
 
 ## 릴리스 파일
 
@@ -34,6 +34,12 @@ GGML 계열 추론 런타임을 Windows·Linux·macOS용으로 미리 빌드해 
 
 - 직접 실행: Actions → **Build qwentts.cpp** (또는 qwenasr.cpp) → Run workflow. `targets`에 `all` 또는 `windows-x64,linux-x64,macos-arm64` 중 일부, `release`를 켜면 `<런타임>-<commit>` 릴리스를 만듭니다.
 - 태그: `qwentts-*`·`qwenasr-*` 태그를 푸시하면 전부 빌드해 그 태그로 릴리스합니다 (같은 커밋을 다시 빌드할 때는 `qwentts-<commit>-r2`처럼).
+
+qwenasr.cpp 빌드는 멈춰 두었습니다. voice-narration이 받아쓰기 검사를 meetdown과 같은 엔진인 CrispASR로 하게 되면서, 새 qwenasr 패키지를 받는 설치 스크립트가 없어졌기 때문입니다.
+- 마지막 릴리스 `qwenasr-9f13c16`은 아직 그것을 쓰는 설치본을 위해 남겨 둡니다.
+- `versions.json`의 qwenasr 항목도 그대로 둡니다.
+- `build-qwenasr.yml`에는 원래 빌드가 주석으로 남아 있습니다. 파일 맨 위에 적힌 대로 주석을 풀면 다시 빌드합니다.
+- 그전까지는 `qwenasr-*` 태그를 푸시해도 빌드하지 않고, 직접 실행하면 안내만 출력합니다.
 
 빌드할 때마다 CUDA까지 모든 패키지를 만들고, 릴리스는 다섯 패키지가 모두 성공했을 때만 나갑니다. 그래서 어떤 버전에 CUDA 패키지가 빠지거나 다른 커밋의 패키지가 섞이지 않습니다. `targets`로 일부만 고르면 시험 빌드만 되고, 이때 `release`를 켜면 거부됩니다.
 
